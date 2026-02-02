@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>粒子煙幕桔梗 - 數位藝術版 (修復播放鎖定)</title>
+    <style>
+        body { margin: 0; background-color: #000; overflow: hidden; cursor: pointer; }
+        #ui {
+            position: absolute; bottom: 30px; left: 50%; transform: translateX(-50%);
+            color: #d1c4e9; font-family: sans-serif; text-align: center;
+            pointer-events: none; width: 100%; text-shadow: 0 0 10px rgba(180,160,255,0.8);
+        }
+    </style>
+</head>
+<body>
+
+<div id="ui">
+    <p><b>【點擊畫面：啟動粒子煙幕桔梗】</b></p>
+    <p id="status">數位藝術同步：桔梗.glb + music.mp3</p>
+</div>
+
+<script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+    }
+</script>
+
+<script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+    let audioContext, analyser, dataArray, audioSource;
+    let isPlaying = false;
+    let isFetching = false; // 用於鎖定加載過程，防止音軌重疊
+
+    // --- 1. 場景初始化 (保持不變) ---
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.position.set(0, 1, 6);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(window.devicePixelRatio);
+    document.body.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+
+    // --- 2. 核心粒子 Shader 材質 (保持不變) ---
+    const particleMaterial = new THREE.ShaderMaterial({
+        uniforms: {
+            uTime: { value: 0 },
+            uAudio: { value: 0 },
+            uColor: { value: new THREE.Color(0x9a8cff) }
+        },
+        vertexShader: `
+            uniform float uTime;
+            uniform float uAudio;
+            attribute vec3 aRandom;
+            varying float vDistance;
+            varying vec3 vPos;
+            void main() {
+                vPos = position;
+                vec3 pos = position;
+                float noise = sin(uTime * 2.0 + position.y * 10.0) * 0.1;
+                pos += aRandom * uAudio * 0.8; 
+                pos.x += noise * uAudio;
+                pos.y += sin(uTime * 0.5 + position.x) * 0.05;
+                vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+                gl_PointSize = (8.0 + uAudio * 20.0) * (1.0 / -mvPosition.z);
+                gl_Position = projectionMatrix * mvPosition;
+                vDistance = length(position);
+            }
+        `,
+        fragmentShader: `
+            uniform vec3 uColor;
+            uniform float uAudio;
+            varying vec3 vPos;
+            void main() {
+                float dist = length(gl_PointCoord - vec2(0.5));
+                if (dist > 0.5) discard;
+                vec3 finalColor = uColor;
+                if(vPos.y < -0.2) {
+                    finalColor = mix(vec3(0.4, 0.8, 0.4), uColor, 0.3);
+                }
+                float alpha = (0.5 - dist) * 2.0;
+                gl_FragColor = vec4(finalColor, alpha * (0.6 + uAudio * 0.4));
+            }
+        `,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+    });
+
+    // --- 3. 加載桔梗模型並轉換為粒子 (保持不變) ---
+    let flowerParticles;
+    new GLTFLoader().load('./桔梗.glb', (gltf) => {
+        const positions = [];
+        gltf.scene.traverse(c => {
+            if (c.isMesh) {
+                const posAttr = c.geometry.attributes.position;
+                for (let i = 0; i < posAttr.count; i++) {
+                    positions.push(posAttr.getX(i), posAttr.getY(i), posAttr.getZ(i));
+                }
+            }
+        });
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+        const rnds = new Float32Array(positions.length);
+        for (let i = 0; i < rnds.length; i++) rnds[i] = (Math.random() - 0.5) * 2.0;
+        geo.setAttribute('aRandom', new THREE.BufferAttribute(rnds, 3));
+        flowerParticles = new THREE.Points(geo, particleMaterial);
+        const box = new THREE.Box3().setFromObject(flowerParticles);
+        const center = box.getCenter(new THREE.Vector3());
+        flowerParticles.position.sub(center);
+        scene.add(flowerParticles);
+    });
+
+    // --- 4. 背景漂浮符號 (保持不變) ---
+    const symbolCount = 100;
+    const symbolGeo = new THREE.BufferGeometry();
+    const symbolPos = new Float32Array(symbolCount * 3);
+    for(let i=0; i<symbolCount * 3; i++) symbolPos[i] = (Math.random() - 0.5) * 15;
+    symbolGeo.setAttribute('position', new THREE.BufferAttribute(symbolPos, 3));
+    const symbols = new THREE.Points(symbolGeo, new THREE.PointsMaterial({
+        color: 0xffffcc, size: 0.05, transparent: true, opacity: 0.5
+    }));
+    scene.add(symbols);
+
+    // --- 5. 修正後的音訊啟動邏輯 ---
+    async function startExperience() {
+        // 如果已經在播放或正在請求，則直接跳出，防止重複啟動
+        if (isPlaying || isFetching) return;
+
+        isFetching = true; // 鎖定
+        const statusText = document.getElementById('status');
+        statusText.innerText = "音樂加載中，請稍候...";
+
+        if (!audioContext) {
+            audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        }
+
+        // 強制 Resume (解決部分瀏覽器暫停問題)
+        if (audioContext.state === 'suspended') {
+            await audioContext.resume();
+        }
+
+        try {
+            const response = await fetch('./music.mp3');
+            const arrayBuffer = await response.arrayBuffer();
+            const buffer = await audioContext.decodeAudioData(arrayBuffer);
+
+            // 再次檢查狀態，防止解碼期間的連擊
+            if (isPlaying) return;
+
+            audioSource = audioContext.createBufferSource();
+            audioSource.buffer = buffer;
+            
+            analyser = audioContext.createAnalyser();
+            analyser.fftSize = 256;
+            dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+            audioSource.connect(analyser);
+            analyser.connect(audioContext.destination);
+            audioSource.loop = true;
+            audioSource.start(0);
+
+            isPlaying = true;
+            statusText.innerText = "同步成功：音樂律動中";
+            document.querySelector('#ui p b').innerText = "【 藝術同步中 】";
+        } catch (e) {
+            console.error(e);
+            statusText.innerText = "音樂加載失敗，請檢查檔案名稱";
+            isFetching = false; // 失敗才解鎖，允許重試
+        }
+    }
+
+    // 使用 pointerdown 作為單一互動源，解決音軌重疊與失效問題
+    window.addEventListener('pointerdown', startExperience);
+
+    // --- 6. 動畫 (保持不變) ---
+    function animate() {
+        requestAnimationFrame(animate);
+        const time = performance.now() * 0.001;
+        if (flowerParticles) flowerParticles.rotation.y += 0.002;
+        symbols.rotation.y -= 0.0005;
+
+        if (isPlaying && analyser) {
+            analyser.getByteFrequencyData(dataArray);
+            let avg = 0;
+            for (let i = 0; i < 10; i++) avg += dataArray[i];
+            avg /= 10;
+
+            let target = Math.max((avg - 50) / 1000, 0); 
+            particleMaterial.uniforms.uAudio.value = THREE.MathUtils.lerp(
+                particleMaterial.uniforms.uAudio.value, Math.min(target, 0.15), 0.05
+            );
+        }
+        particleMaterial.uniforms.uTime.value = time;
+        controls.update();
+        renderer.render(scene, camera);
+    }
+    animate();
+
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+</script>
+</body>
+</html>
